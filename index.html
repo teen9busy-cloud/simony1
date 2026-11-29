@@ -3917,23 +3917,26 @@ async function adminSettings(){
   const { data } = await sb.from('app_settings').select('*')
     .eq('key','show_client_history_across_regions').maybeSingle();
   const on = data ? !!data.value : true;   // 행이 없으면 기본값(보이게)
+  const canEdit = isSuper();
   const html = `<div class="panel">
     <h2>설정</h2>
-    <div class="desc">시모니 전체에 적용되는 값입니다. 관리자·최종관리자 모두 바꿀 수 있습니다.</div>
+    <div class="desc">시모니 전체에 적용되는 값입니다. 전역 설정 변경은 최종관리자만 할 수 있습니다.</div>
     <div class="section-title">지역 이동 시 이전 상담 기록 접근</div>
     <p style="margin:0 0 14px">내담자가 인사이동으로 다른 지역에 옮겨진 뒤에도, 지금 그 내담자를
       담당하는 지역의 상담사가 예전 지역에서 쓴 상담 기록까지 이어서 볼 수 있게 할지 정합니다.
-      기본값은 '보이게'입니다.</div>
+      기본값은 '보이게'입니다.</p>
     <div class="actions" style="margin-top:0;padding-top:0;border-top:0">
-      <button class="btn${on?'':' ghost'}" onclick="setClientHistoryVisible(true)">보이게 (기본값)</button>
-      <button class="btn${!on?'':' ghost'}" onclick="setClientHistoryVisible(false)">안 보이게</button>
+      <button class="btn${on?'':' ghost'}" ${canEdit?'onclick="setClientHistoryVisible(true)"':'disabled title="최종관리자만 변경 가능"'}>보이게 (기본값)</button>
+      <button class="btn${!on?'':' ghost'}" ${canEdit?'onclick="setClientHistoryVisible(false)"':'disabled title="최종관리자만 변경 가능"'}>안 보이게</button>
     </div>
     <div class="hint" style="margin-top:10px">지금 설정: <b>${on?'보이게':'안 보이게'}</b>${
-      data?.updated_at ? ` · ${fmtDate(data.updated_at)}에 마지막으로 바뀜` : ''}</div>
+      data?.updated_at ? ` · ${fmtDate(data.updated_at)}에 마지막으로 바뀜` : ''}${
+      canEdit ? '' : ' · (변경은 최종관리자 계정으로 진행해 주세요)'}</div>
   </div>`;
   $('adminBody').innerHTML = html;
 }
 async function setClientHistoryVisible(v){
+  if(!isSuper()){ toast('전역 설정은 최종관리자만 바꿀 수 있습니다','bad'); return; }
   const { error } = await sb.from('app_settings').upsert({
     key:'show_client_history_across_regions', value:v,
     updated_by:S.me.id, updated_at:new Date().toISOString(),
@@ -7222,26 +7225,24 @@ async function submitPublicTest(){
 
   btn.disabled = true; btn.textContent = '저장 중…';
 
-  let matched = null;
-  try{
-    const { data: mid, error: mErr } = await sb.rpc('match_client_for_simple_test', {
-      p_region_id: regionId, p_name: name, p_birth: birth,
-    });
-    if(!mErr) matched = mid || null;
-  }catch(e){ /* 매칭에 실패해도 검사 결과 저장은 계속 진행합니다 */ }
-
-  const payload = {
-    region_id: regionId, client_name: name, birth_date: birth,
-    client_id: matched, match_status: matched ? 'matched' : 'pending',
-    tested_at: new Date().toISOString(),
-    ptsd_score: ptsd, dep_score: dep, suicide_risk: suicide,
-    answers: Object.assign({ q1:a.q1,q2:a.q2,q3:a.q3,q4:a.q4,q5:a.q5,q6:a.q6,q7:a.q7 },
-      dept ? { department: dept } : {}),
-  };
-  const { error } = await sb.from('simple_tests').insert(payload);
+  // 서버 측 통합 RPC(submit_public_simple_test)로 검증·명부매칭·저장을 원자적으로 처리합니다.
+  // (비로그인 요청에 내담자 UUID나 존재 여부를 노출하지 않습니다.)
+  const answersObj = Object.assign(
+    { q1:a.q1, q2:a.q2, q3:a.q3, q4:a.q4, q5:a.q5, q6:a.q6, q7:a.q7 },
+    dept ? { department: dept } : {}
+  );
+  const { error } = await sb.rpc('submit_public_simple_test', {
+    p_region_id: regionId,
+    p_name: name,
+    p_birth: birth,
+    p_ptsd_score: ptsd,
+    p_dep_score: dep,
+    p_suicide_risk: suicide,
+    p_answers: answersObj,
+  });
   btn.disabled = false; btn.textContent = '검사 제출';
   if(error){ toast('저장하지 못했습니다: '+error.message, 'bad'); return; }
-  showPublicTestResult({ name, ptsd, dep, suicide, matched: !!matched });
+  showPublicTestResult({ name, ptsd, dep, suicide });
 }
 function showPublicTestResult(r){
   const hi = r.ptsd>=CUT.ptsd || r.dep>=CUT.dep || r.suicide>=CUT.suicide;
@@ -7271,8 +7272,8 @@ function showPublicTestResult(r){
       : `<div class="msg info" style="margin-top:18px;font-size:17px">
         기준을 넘은 항목은 없습니다. 다만 점수와 무관하게 마음이 힘드실 때는
         언제든 상담을 신청하실 수 있습니다.</div>`}
-    ${r.matched ? '' : `<div class="hint" style="margin-top:12px">
-      명부에서 본인을 바로 찾지 못해 담당자가 확인할 예정입니다. 결과는 정상 저장되었습니다.</div>`}
+    <div class="hint" style="margin-top:12px">
+      검사 결과가 정상 저장되었습니다. 담당자가 확인 후 필요 시 안내드릴 예정입니다.</div>
     <div class="actions">
       <button class="btn ghost" onclick="renderPublicTest(hashRegion('publictest'))">다른 사람 검사하기</button>
     </div></div>`;
