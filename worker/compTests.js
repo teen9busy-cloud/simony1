@@ -1,5 +1,5 @@
 // Comprehensive Psychological Assessment (comp_tests): Gemini inline PDF + R2 + Deterministic Roster Match
-import { sbFetch, sbFetchBinary, writeSysLog } from './supabase.js';
+import { sbFetch, sbFetchBinary, writeAudit, writeSysLog } from './supabase.js';
 import { canManageRegion, expandRegionSubtree } from './auth.js';
 import { normalizeBirth } from './clientSync.js';
 
@@ -444,17 +444,47 @@ export async function handleCompTestUpload(ctx, formData, env) {
   return { count: results.length, results };
 }
 
-export async function handleCompTestFile(ctx, testId, env, signUrlFn) {
-  const tr = await sbFetch(env, `/rest/v1/comp_tests?id=eq.${encodeURIComponent(testId)}&select=pdf_url,client_name,region_id,source_filename&limit=1`, { useServiceRole: true });
+async function canReadCompTestPdf(ctx, compRow, env) {
+  if (ctx.isSuperAdmin) return true;
+  if (compRow.region_id && ctx.regionSet.has(compRow.region_id)) return true;
+  if (!compRow.client_id) return false;
+  const [cRes, setRes] = await Promise.all([
+    sbFetch(env, `/rest/v1/clients?id=eq.${encodeURIComponent(compRow.client_id)}&select=region_id&limit=1`, { useServiceRole: true }),
+    sbFetch(env, '/rest/v1/app_settings?key=eq.show_client_history_across_regions&select=value&limit=1', { useServiceRole: true }),
+  ]);
+  const histVisible = Array.isArray(setRes.data) && setRes.data[0] ? setRes.data[0].value !== false : true;
+  if (!histVisible) return false;
+  const client = Array.isArray(cRes.data) ? cRes.data[0] : null;
+  return !!(client?.region_id && ctx.regionSet.has(client.region_id));
+}
+
+export async function handleCompTestFile(ctx, testId, env, signUrlFn, executionCtx = null) {
+  const tr = await sbFetch(env, `/rest/v1/comp_tests?id=eq.${encodeURIComponent(testId)}&select=id,pdf_url,client_id,client_name,region_id,source_filename&limit=1`, { useServiceRole: true });
   const t = Array.isArray(tr.data) ? tr.data[0] : null;
   if (!t) throw Object.assign(new Error('그런 검사 기록이 없습니다.'), { status: 404 });
-  const chk = canManageRegion(ctx, t.region_id);
-  if (!chk.ok) throw Object.assign(new Error(chk.msg), { status: chk.status });
+  const allowed = await canReadCompTestPdf(ctx, t, env);
+  if (!allowed) {
+    throw Object.assign(new Error('담당 지역 또는 담당 내담자의 종합심리검사 결과지만 열람할 수 있습니다.'), { status: 403 });
+  }
   if (!t.pdf_url) throw Object.assign(new Error('결과지 파일이 없습니다.'), { status: 404 });
+
+  const logAccess = () => {
+    const p = writeAudit(env, {
+      tableName: 'comp_tests',
+      recordId: t.id,
+      action: 'pdf_view',
+      actor: ctx.user,
+      summary: `종합심리검사 원본 PDF 열람: ${t.client_name || t.source_filename || t.id}`,
+    });
+    if (executionCtx?.waitUntil) executionCtx.waitUntil(p);
+    else p.catch(() => {});
+  };
 
   if (t.pdf_url.startsWith('r2://')) {
     const key = t.pdf_url.slice(5);
-    return { url: await signUrlFn(key, 300, t.source_filename || `${t.client_name || 'test'}.pdf`) };
+    const url = await signUrlFn(key, 300, t.source_filename || `${t.client_name || 'test'}.pdf`);
+    logAccess();
+    return { url };
   }
 
   // Legacy Supabase Storage path -> check file_objects first (migrated to R2), else Supabase signed URL
@@ -468,7 +498,9 @@ export async function handleCompTestFile(ctx, testId, env, signUrlFn) {
       { useServiceRole: true }
     );
     if (Array.isArray(fo.data) && fo.data[0]?.r2_key) {
-      return { url: await signUrlFn(fo.data[0].r2_key, 300, t.source_filename || 'comp-test.pdf') };
+      const url = await signUrlFn(fo.data[0].r2_key, 300, t.source_filename || 'comp-test.pdf');
+      logAccess();
+      return { url };
     }
     const sr = await sbFetch(env, `/storage/v1/object/sign/comp-tests/${legacyPath}`, {
       method: 'POST', useServiceRole: true, body: { expiresIn: 300 },
@@ -476,6 +508,7 @@ export async function handleCompTestFile(ctx, testId, env, signUrlFn) {
     if (sr.ok && sr.data?.signedURL) {
       const base = String(env.SUPABASE_URL).replace(/\/+$/, '');
       const u = sr.data.signedURL.startsWith('http') ? sr.data.signedURL : `${base}/storage/v1${sr.data.signedURL}`;
+      logAccess();
       return { url: u };
     }
   }

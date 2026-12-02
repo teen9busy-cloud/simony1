@@ -350,11 +350,12 @@ export default {
       }
       const compMatch = pathname.match(/^\/api\/comp-tests\/([0-9a-f-]{36})(?:\/(file|candidates|link))?$/i);
       if (compMatch) {
-        const { ctx, res } = await requireCtx(request, env, { minRole: 'manager' });
-        if (res) return res;
         const [, testId, sub] = compMatch;
+        const isReadPdf = sub === 'file' && method === 'GET';
+        const { ctx, res } = await requireCtx(request, env, { minRole: isReadPdf ? 'counselor' : 'manager' });
+        if (res) return res;
         const signFn = (k, ttl, nm) => mintSignedFileUrl(request, env, k, ttl, nm);
-        if (sub === 'file' && method === 'GET') return jsonRes(await handleCompTestFile(ctx, testId, env, signFn), 200, ctx.setCookies);
+        if (sub === 'file' && method === 'GET') return jsonRes(await handleCompTestFile(ctx, testId, env, signFn, executionCtx), 200, ctx.setCookies);
         if (sub === 'candidates' && method === 'GET') return jsonRes(await handleCompTestCandidates(ctx, testId, env), 200, ctx.setCookies);
         if (sub === 'link' && method === 'POST') {
           const b = await readJson(request);

@@ -3204,10 +3204,16 @@ async function renderOps(){
 
   // 올해 기록을 폼별·월별로 셉니다
   const ids = forms.map(f=>f.id);
-  const { data, error } = await sb.from('form_records').select('form_id,data,created_at')
-    .in('form_id', ids).limit(5000);
   const box = $('opsBody');
-  if(error){ box.innerHTML = `<div class="msg bad">${esc(error.message)}</div>`; return; }
+  let data = [];
+  try {
+    data = await svFetchAll(() =>
+      sb.from('form_records').select('form_id,data,created_at').in('form_id', ids).order('id')
+    );
+  } catch (err) {
+    box.innerHTML = `<div class="msg bad">${esc(err?.message || '불러오기 오류')}</div>`;
+    return;
+  }
 
   // 각 폼의 날짜 항목을 알아야 '몇 월 기록인지' 셀 수 있습니다
   const { data: ff } = await sb.from('form_fields').select('form_id,field_key,field_type,sort_order')
@@ -7465,7 +7471,7 @@ async function adminSimple(){
    3) 서식별 단일 통계 (renderSingleFormStats) — 기존 단일 폼 항목별 자동 집계
    ═══════════════════════════════════════════════════ */
 
-const STATS_DEFAULT_START = '2026-10-01';
+const STATS_DEFAULT_START = '2026-01-01';
 
 function getQuarterDates(now = new Date(Date.now() + 9 * 3600000)){
   const y = now.toISOString().slice(0, 4);

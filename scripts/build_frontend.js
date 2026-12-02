@@ -684,6 +684,33 @@ replaceMust(
   'removeLegacyBackendPanel'
 );
 
+// 18. Fix renderOps 5000 limit truncation (use svFetchAll) & widen STATS_DEFAULT_START for 2026 migration
+replaceMust(
+  `  const ids = forms.map(f=>f.id);
+  const { data, error } = await sb.from('form_records').select('form_id,data,created_at')
+    .in('form_id', ids).limit(5000);
+  const box = $('opsBody');
+  if(error){ box.innerHTML = \`<div class="msg bad">\${esc(error.message)}</div>\`; return; }`,
+  `  const ids = forms.map(f=>f.id);
+  const box = $('opsBody');
+  let data = [];
+  try {
+    data = await svFetchAll(() =>
+      sb.from('form_records').select('form_id,data,created_at').in('form_id', ids).order('id')
+    );
+  } catch (err) {
+    box.innerHTML = \`<div class="msg bad">\${esc(err?.message || '불러오기 오류')}</div>\`;
+    return;
+  }`,
+  'renderOpsSvFetchAll'
+);
+
+replaceMust(
+  `const STATS_DEFAULT_START = '2026-10-01';`,
+  `const STATS_DEFAULT_START = '2026-01-01';`,
+  'statsDefaultStartFullYear'
+);
+
 html = html.replaceAll('Cloud Run 서버(simony-api2)', '보안 게이트웨이 서버(Cloudflare Worker)');
 const lastBody = html.lastIndexOf('</body>');
 if (lastBody < 0) throw new Error('Final </body> not found');
