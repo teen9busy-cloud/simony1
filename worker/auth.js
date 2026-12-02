@@ -3,8 +3,146 @@ import { sbFetch, writeAudit, writeSysLog } from './supabase.js';
 
 const AT_COOKIE = 'sm_at';
 const RT_COOKIE = 'sm_rt';
+const CTX_COOKIE = 'sm_ctx';
 const ROLE_RANK = { counselor: 1, manager: 2, super_admin: 3 };
 const VIRTUAL_EMAIL_DOMAIN = 'simony.local';
+const CTX_TTL_MS = 30 * 1000;
+const REGIONS_TTL_MS = 60 * 1000;
+const SCOPE_CACHE_MAX = 500;
+const CTX_KEY_DOMAIN = 'ctx-key-domain-v1:simony1';
+
+const _hmacKeyCache = new Map();
+const _scopeCache = new Map();
+let _allRegionsCache = { data: null, exp: 0 };
+
+function b64UrlEncodeBytes(bytes) {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function b64UrlDecodeToBytes(str) {
+  const pad = str.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((str.length + 3) % 4);
+  const bin = atob(pad);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function sha256HexPrefix(text, hexLen = 32) {
+  const dig = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(text || '')));
+  const bytes = new Uint8Array(dig);
+  let hex = '';
+  for (let i = 0; i < bytes.length && hex.length < hexLen; i++) {
+    hex += bytes[i].toString(16).padStart(2, '0');
+  }
+  return hex.slice(0, hexLen);
+}
+
+function isJwtUnexpired(accessToken) {
+  try {
+    const parts = String(accessToken || '').split('.');
+    if (parts.length !== 3) return false;
+    const payload = JSON.parse(new TextDecoder().decode(b64UrlDecodeToBytes(parts[1])));
+    return Number.isFinite(payload.exp) && payload.exp * 1000 > Date.now() + 5000;
+  } catch {
+    return false;
+  }
+}
+
+async function deriveCtxKey(env) {
+  const secret = env.FILE_SIGNING_SECRET;
+  if (!secret) return null;
+  if (_hmacKeyCache.has(secret)) return _hmacKeyCache.get(secret);
+  const masterKey = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const derivedBytes = await crypto.subtle.sign('HMAC', masterKey, new TextEncoder().encode(CTX_KEY_DOMAIN));
+  const derivedKey = await crypto.subtle.importKey(
+    'raw',
+    derivedBytes,
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign', 'verify']
+  );
+  if (_hmacKeyCache.size > 8) _hmacKeyCache.clear();
+  _hmacKeyCache.set(secret, derivedKey);
+  return derivedKey;
+}
+
+async function mintCtxCookieHeader(request, env, ctx) {
+  const key = await deriveCtxKey(env);
+  if (!key || !ctx?.accessToken || !ctx?.user?.id || !ctx?.authUser?.id) return null;
+  const atHash = await sha256HexPrefix(ctx.accessToken, 32);
+  const payloadObj = {
+    v: 1,
+    sub: ctx.authUser.id,
+    uid: ctx.user.id,
+    un: ctx.user.username,
+    le: ctx.user.login_email || ctx.authUser.email,
+    nm: ctx.user.name,
+    rl: ctx.user.role,
+    em: ctx.user.email || null,
+    ne: !!ctx.user.notify_email,
+    mcp: !!ctx.user.must_change_password,
+    ah: atHash,
+    exp: Date.now() + CTX_TTL_MS,
+  };
+  const payloadB64 = b64UrlEncodeBytes(new TextEncoder().encode(JSON.stringify(payloadObj)));
+  const sigBuf = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payloadB64));
+  const tokenVal = `${payloadB64}.${b64UrlEncodeBytes(new Uint8Array(sigBuf))}`;
+  if (tokenVal.length > 900) {
+    console.warn('[auth-ctx] simony1 cookie payload unexpectedly large:', tokenVal.length);
+    return null;
+  }
+  const isHttps = new URL(request.url).protocol === 'https:';
+  const sec = isHttps ? '; Secure' : '';
+  return `${CTX_COOKIE}=${tokenVal}; Path=/; HttpOnly; SameSite=Lax; Max-Age=30${sec}`;
+}
+
+async function verifyCtxCookie(rawToken, env, accessToken) {
+  if (!rawToken || !accessToken || !isJwtUnexpired(accessToken)) return null;
+  const dot = rawToken.indexOf('.');
+  if (dot <= 0) return null;
+  const payloadB64 = rawToken.slice(0, dot);
+  const sigB64 = rawToken.slice(dot + 1);
+  if (!payloadB64 || !sigB64) return null;
+
+  const key = await deriveCtxKey(env);
+  if (!key) return null;
+  try {
+    const valid = await crypto.subtle.verify('HMAC', key, b64UrlDecodeToBytes(sigB64), new TextEncoder().encode(payloadB64));
+    if (!valid) return null;
+    const obj = JSON.parse(new TextDecoder().decode(b64UrlDecodeToBytes(payloadB64)));
+    if (!obj || obj.v !== 1 || !obj.uid || !obj.sub || !obj.rl || !obj.exp || obj.exp <= Date.now()) return null;
+    const expectedAtHash = await sha256HexPrefix(accessToken, 32);
+    if (obj.ah !== expectedAtHash) return null;
+    return obj;
+  } catch {
+    return null;
+  }
+}
+
+function setBoundedScope(userId, val) {
+  if (_scopeCache.has(userId)) _scopeCache.delete(userId);
+  while (_scopeCache.size >= SCOPE_CACHE_MAX) {
+    _scopeCache.delete(_scopeCache.keys().next().value);
+  }
+  _scopeCache.set(userId, { ...val, exp: Date.now() + CTX_TTL_MS });
+}
+
+export function invalidateUserScopeCache(userId) {
+  if (userId) _scopeCache.delete(userId);
+}
+
+export function invalidateAllRegionsCache() {
+  _allRegionsCache = { data: null, exp: 0 };
+  _scopeCache.clear();
+}
 
 export function hasMinRole(role, minRole) {
   return (ROLE_RANK[role] || 0) >= (ROLE_RANK[minRole] || 99);
@@ -34,6 +172,7 @@ export function buildAuthCookies(request, accessToken, refreshToken) {
   const sec = isHttps ? '; Secure' : '';
   const cookies = [
     `${AT_COOKIE}=${encodeURIComponent(accessToken)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600${sec}`,
+    `${CTX_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${sec}`,
   ];
   if (refreshToken) {
     cookies.push(`${RT_COOKIE}=${encodeURIComponent(refreshToken)}; Path=/api; HttpOnly; SameSite=Lax; Max-Age=1209600${sec}`);
@@ -47,6 +186,7 @@ export function buildClearCookies(request) {
   return [
     `${AT_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${sec}`,
     `${RT_COOKIE}=; Path=/api; HttpOnly; SameSite=Lax; Max-Age=0${sec}`,
+    `${CTX_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${sec}`,
     // Clear legacy path if any
     `${RT_COOKIE}=; Path=/api/auth; HttpOnly; SameSite=Lax; Max-Age=0${sec}`,
   ];
@@ -100,9 +240,14 @@ export async function checkRateLimit(env, key, maxHits, windowSec) {
   }
 }
 
-export async function loadAllRegions(env) {
+export async function loadAllRegions(env, { bypassCache = false } = {}) {
+  if (!bypassCache && _allRegionsCache.data && _allRegionsCache.exp > Date.now()) {
+    return _allRegionsCache.data;
+  }
   const r = await sbFetch(env, '/rest/v1/regions?select=*&order=sort_order,name', { useServiceRole: true });
-  return Array.isArray(r.data) ? r.data : [];
+  const rows = Array.isArray(r.data) ? r.data : [];
+  _allRegionsCache = { data: rows, exp: Date.now() + REGIONS_TTL_MS };
+  return rows;
 }
 
 export function expandRegionSubtree(allRegions, rootIds) {
@@ -168,7 +313,27 @@ export function verifyCsrf(request) {
   return true;
 }
 
-export async function resolveCtx(request, env) {
+async function loadUserScope(env, userId, role, { bypassRegionsCache = false } = {}) {
+  const cached = !bypassRegionsCache ? _scopeCache.get(userId) : null;
+  if (cached && cached.exp > Date.now()) {
+    const allRegions = await loadAllRegions(env);
+    return { ...cached, allRegions };
+  }
+  const [urRes, allRegions] = await Promise.all([
+    role === 'super_admin'
+      ? Promise.resolve(null)
+      : sbFetch(env, `/rest/v1/user_regions?user_id=eq.${encodeURIComponent(userId)}&select=region_id`, { useServiceRole: true }),
+    loadAllRegions(env, { bypassCache: bypassRegionsCache }),
+  ]);
+  const directRegionIds = (Array.isArray(urRes?.data) ? urRes.data : []).map(x => x.region_id);
+  const regionIds = role === 'super_admin'
+    ? allRegions.map(r => r.id)
+    : expandRegionSubtree(allRegions, directRegionIds);
+  setBoundedScope(userId, { directRegionIds, regionIds });
+  return { directRegionIds, regionIds, allRegions };
+}
+
+export async function resolveCtx(request, env, { fresh = false } = {}) {
   const cookies = parseCookies(request);
   let accessToken = cookies[AT_COOKIE] || '';
   const refreshToken = cookies[RT_COOKIE] || '';
@@ -178,8 +343,39 @@ export async function resolveCtx(request, env) {
   }
   if (!accessToken && !refreshToken) return null;
 
-  let authUser = null;
   let setCookies = [];
+
+  if (!fresh && accessToken && cookies[CTX_COOKIE]) {
+    const cached = await verifyCtxCookie(cookies[CTX_COOKIE], env, accessToken);
+    if (cached) {
+      const { directRegionIds, regionIds, allRegions } = await loadUserScope(env, cached.uid, cached.rl);
+      return {
+        accessToken,
+        authUser: { id: cached.sub, email: cached.le },
+        user: {
+          id: cached.uid,
+          auth_user_id: cached.sub,
+          username: cached.un,
+          name: cached.nm,
+          role: cached.rl,
+          email: cached.em,
+          notify_email: !!cached.ne,
+          must_change_password: !!cached.mcp,
+          is_active: true,
+          login_email: cached.le,
+        },
+        directRegionIds,
+        regionIds,
+        regionSet: new Set(regionIds),
+        allRegions,
+        isSuperAdmin: cached.rl === 'super_admin',
+        ip: clientIp(request),
+        setCookies,
+      };
+    }
+  }
+
+  let authUser = null;
 
   if (accessToken) {
     const uRes = await sbFetch(env, '/auth/v1/user', { token: accessToken });
@@ -208,16 +404,9 @@ export async function resolveCtx(request, env) {
   const user = Array.isArray(profRes.data) ? profRes.data[0] : null;
   if (!user || user.is_active === false) return null;
 
-  const [urRes, allRegions] = await Promise.all([
-    sbFetch(env, `/rest/v1/user_regions?user_id=eq.${encodeURIComponent(user.id)}&select=region_id`, { useServiceRole: true }),
-    loadAllRegions(env),
-  ]);
-  const directRegionIds = (Array.isArray(urRes.data) ? urRes.data : []).map(x => x.region_id);
-  const regionIds = user.role === 'super_admin'
-    ? allRegions.map(r => r.id)
-    : expandRegionSubtree(allRegions, directRegionIds);
+  const { directRegionIds, regionIds, allRegions } = await loadUserScope(env, user.id, user.role, { bypassRegionsCache: fresh });
 
-  return {
+  const ctx = {
     accessToken,
     authUser,
     user: { ...user, login_email: authUser.email },
@@ -229,10 +418,13 @@ export async function resolveCtx(request, env) {
     ip: clientIp(request),
     setCookies,
   };
+  const ctxCookie = await mintCtxCookieHeader(request, env, ctx);
+  if (ctxCookie) ctx.setCookies.push(ctxCookie);
+  return ctx;
 }
 
-export async function requireCtx(request, env, { minRole = null, allowMustChange = false } = {}) {
-  const ctx = await resolveCtx(request, env);
+export async function requireCtx(request, env, { minRole = null, allowMustChange = false, fresh = false } = {}) {
+  const ctx = await resolveCtx(request, env, { fresh });
   if (!ctx) {
     return { res: jsonRes({ error: '로그인이 필요합니다.' }, 401, buildClearCookies(request)) };
   }
@@ -361,7 +553,7 @@ export async function handleLogin(request, env, executionCtx) {
 export async function handleUsersAdmin(request, env, executionCtx, pathname, method) {
   // GET /api/users or GET /api/users/login-emails
   if ((pathname === '/api/users' || pathname === '/api/users/login-emails') && method === 'GET') {
-    const { ctx, res } = await requireCtx(request, env, { minRole: 'manager' });
+    const { ctx, res } = await requireCtx(request, env, { minRole: 'manager', fresh: true });
     if (res) return res;
 
     const [uRes, urRes, authRes] = await Promise.all([
@@ -410,7 +602,7 @@ export async function handleUsersAdmin(request, env, executionCtx, pathname, met
 
   // POST /api/users -> create new user
   if (pathname === '/api/users' && method === 'POST') {
-    const { ctx, res } = await requireCtx(request, env, { minRole: 'manager' });
+    const { ctx, res } = await requireCtx(request, env, { minRole: 'manager', fresh: true });
     if (res) return res;
 
     const body = await readJson(request);
@@ -504,7 +696,7 @@ export async function handleUsersAdmin(request, env, executionCtx, pathname, met
 
   const targetId = m[1];
   const sub = m[2] || '';
-  const { ctx, res } = await requireCtx(request, env, { minRole: 'manager' });
+  const { ctx, res } = await requireCtx(request, env, { minRole: 'manager', fresh: true });
   if (res) return res;
 
   const [tRes, urRes] = await Promise.all([
@@ -554,6 +746,7 @@ export async function handleUsersAdmin(request, env, executionCtx, pathname, met
       method: 'PATCH', useServiceRole: true,
       body: { must_change_password: true, temp_password_expires_at: tempExp, failed_login_count: 0, locked_until: null },
     });
+    invalidateUserScopeCache(target.id);
     executionCtx.waitUntil(writeAudit(env, {
       tableName: 'users', recordId: target.id, action: 'update', actor: ctx.user,
       summary: `임시 비밀번호 발급: ${target.name}(${target.username})`,
@@ -579,6 +772,7 @@ export async function handleUsersAdmin(request, env, executionCtx, pathname, met
         method: 'POST', useServiceRole: true,
       }).catch(() => {});
     }
+    invalidateUserScopeCache(target.id);
     executionCtx.waitUntil(writeAudit(env, {
       tableName: 'users', recordId: target.id, action: 'update', actor: ctx.user,
       summary: `${target.name}(${target.username}) ${nextActive ? '활성화' : '사용 중지'}`,
@@ -614,6 +808,7 @@ export async function handleUsersAdmin(request, env, executionCtx, pathname, met
         });
       }
     }
+    invalidateUserScopeCache(target.id);
     executionCtx.waitUntil(writeAudit(env, {
       tableName: 'users', recordId: target.id, action: 'update', actor: ctx.user,
       summary: `사용자 정보 수정: ${patch.name}(${target.username})`,

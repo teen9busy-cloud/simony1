@@ -4,7 +4,10 @@ import {
   verifyCsrf, requireCtx, handleLogin, handleUsersAdmin,
   jsonRes, readJson, validateNewPassword, buildAuthCookies, buildClearCookies,
   checkRateLimit, clientIp, loadAllRegions, canManageRegion, expandRegionSubtree,
+  invalidateUserScopeCache, invalidateAllRegionsCache,
 } from './auth.js';
+
+let _surveyQuestionsCache = { data: null, exp: 0 };
 import { handleQuery, handleRpc } from './gateway.js';
 import { listCycles, createCycle, updateCycle, closeCycle, assignUnassignedRecords, getCycleArchiveManifest } from './cycles.js';
 import { handleClientTemplate, handleClientSyncPreview, handleClientSyncApply } from './clientSync.js';
@@ -133,8 +136,13 @@ export default {
         return jsonRes({ departments: Array.isArray(r.data) ? r.data : [] });
       }
       if (pathname === '/api/public/survey-questions' && method === 'GET') {
+        if (_surveyQuestionsCache.data && _surveyQuestionsCache.exp > Date.now()) {
+          return jsonRes({ questions: _surveyQuestionsCache.data });
+        }
         const r = await sbFetch(env, '/rest/v1/survey_questions?is_active=is.true&select=*&order=sort_order,no', { useServiceRole: true });
-        return jsonRes({ questions: Array.isArray(r.data) ? r.data : [] });
+        const questions = Array.isArray(r.data) ? r.data : [];
+        _surveyQuestionsCache = { data: questions, exp: Date.now() + 60 * 1000 };
+        return jsonRes({ questions });
       }
       if (pathname === '/api/public/simple-tests' && method === 'POST') {
         const ip = clientIp(request);
@@ -188,7 +196,7 @@ export default {
         return await handleLogin(request, env, executionCtx);
       }
       if (pathname === '/api/auth/me' && method === 'GET') {
-        const { ctx, res } = await requireCtx(request, env, { allowMustChange: true });
+        const { ctx, res } = await requireCtx(request, env, { allowMustChange: true, fresh: true });
         if (res) return res;
         let cycles = [];
         if (!ctx.user.must_change_password) {
@@ -214,7 +222,7 @@ export default {
         }, 200, ctx.setCookies);
       }
       if (pathname === '/api/auth/change-password' && method === 'POST') {
-        const { ctx, res } = await requireCtx(request, env, { allowMustChange: true });
+        const { ctx, res } = await requireCtx(request, env, { allowMustChange: true, fresh: true });
         if (res) return res;
         const okRate = await checkRateLimit(env, `sm_chpw:${ctx.user.id}`, 10, 600);
         if (!okRate) return jsonRes({ error: '비밀번호 변경 시도가 너무 많습니다. 10분 후 다시 시도해 주세요.' }, 429);
@@ -241,6 +249,7 @@ export default {
         const fresh = await sbFetch(env, '/auth/v1/token?grant_type=password', {
           method: 'POST', body: { email: ctx.user.login_email, password: pwCheck.password },
         });
+        invalidateUserScopeCache(ctx.user.id);
         executionCtx.waitUntil(writeSysLog(env, { actor: ctx.user.name, action: '비밀번호 변경', target: ctx.user.username }));
         const cookies = fresh.ok && fresh.data?.access_token
           ? buildAuthCookies(request, fresh.data.access_token, fresh.data.refresh_token)
@@ -249,6 +258,7 @@ export default {
       }
       if (pathname === '/api/auth/logout' && method === 'POST') {
         const ctx = await requireCtx(request, env, { allowMustChange: true }).catch(() => null);
+        if (ctx?.ctx?.user?.id) invalidateUserScopeCache(ctx.ctx.user.id);
         if (ctx?.ctx?.accessToken) {
           executionCtx.waitUntil(sbFetch(env, '/auth/v1/logout', { method: 'POST', token: ctx.ctx.accessToken }).catch(() => {}));
         }
@@ -263,10 +273,22 @@ export default {
 
       // ── DB & RPC Gateway ──
       if (pathname === '/api/db/query' && method === 'POST') {
-        const { ctx, res } = await requireCtx(request, env);
-        if (res) return res;
+        const initial = await requireCtx(request, env);
+        if (initial.res) return initial.res;
         const body = await readJson(request);
+        let ctx = initial.ctx;
+        if (body?.table === 'audit_logs') {
+          const refreshed = await requireCtx(request, env, { fresh: true });
+          if (refreshed.res) return refreshed.res;
+          ctx = refreshed.ctx;
+        }
         const result = await handleQuery(ctx, body, env);
+        if (body?.table === 'regions' && body?.action && body.action !== 'select') {
+          invalidateAllRegionsCache();
+        }
+        if (body?.table === 'survey_questions' && body?.action && body.action !== 'select') {
+          _surveyQuestionsCache = { data: null, exp: 0 };
+        }
         return jsonRes(result, 200, ctx.setCookies);
       }
       const rpcMatch = pathname.match(/^\/api\/rpc\/([a-z_][a-z0-9_]*)$/);
@@ -285,15 +307,16 @@ export default {
         return jsonRes(await listCycles(ctx, env), 200, ctx.setCookies);
       }
       if (pathname === '/api/cycles' && method === 'POST') {
-        const { ctx, res } = await requireCtx(request, env, { minRole: 'manager' });
+        const { ctx, res } = await requireCtx(request, env, { minRole: 'manager', fresh: true });
         if (res) return res;
         return jsonRes(await createCycle(ctx, await readJson(request), env), 201, ctx.setCookies);
       }
       const cycMatch = pathname.match(/^\/api\/cycles\/([0-9a-f-]{36})(?:\/(close|assign-unassigned|archive-manifest))?$/i);
       if (cycMatch) {
-        const { ctx, res } = await requireCtx(request, env);
-        if (res) return res;
         const [, cycId, sub] = cycMatch;
+        const isWrite = method === 'PATCH' || sub === 'close' || sub === 'assign-unassigned';
+        const { ctx, res } = await requireCtx(request, env, { fresh: isWrite });
+        if (res) return res;
         if (!sub && method === 'PATCH') return jsonRes(await updateCycle(ctx, cycId, await readJson(request), env), 200, ctx.setCookies);
         if (sub === 'close' && method === 'POST') return jsonRes(await closeCycle(ctx, cycId, env), 200, ctx.setCookies);
         if (sub === 'assign-unassigned' && method === 'POST') return jsonRes(await assignUnassignedRecords(ctx, cycId, env), 200, ctx.setCookies);
