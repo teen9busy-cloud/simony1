@@ -1,0 +1,12 @@
+{
+  "speaker": "male",
+  "speed": 0.9,
+  "pitch": 50,
+  "offsets": {
+    "inhale": 0,
+    "hold": 0.1,
+    "exhale": 0,
+    "complete": 0.5
+  },
+  "updated_at": "2026-10-29T01:36:30.000Z"
+}

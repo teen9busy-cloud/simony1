@@ -1,0 +1,13 @@
+{
+  "name": "simony",
+  "version": "2.0.0",
+  "private": true,
+  "description": "시모니 1.0 (Simony) — Cloudflare Workers + R2 + Supabase 서울 통합 플랫폼",
+  "scripts": {
+    "build": "node scripts/build_frontend.js",
+    "deploy": "node scripts/build_frontend.js && wrangler deploy"
+  },
+  "dependencies": {
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
+  }
+}
