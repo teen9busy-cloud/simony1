@@ -652,6 +652,38 @@ replaceMust(
   .replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/[\\r\\n]/g,' ');`,
   'hardenJsq'
 );
+// 17. Remove obsolete Cloud Run backend URL panel from adminSync()
+replaceMust(
+  `function adminSync(){
+  const api = apiBase();
+  const rid = S._syncRegion || S.regions[0]?.id;
+  S._syncRegion = rid;
+  $('adminBody').innerHTML = \`
+  <div class="panel">
+    <h2>백엔드 주소</h2>
+    <div class="desc">템플릿 생성과 인사이동 대조는 서버가 처리합니다.
+      Cloud Run 주소를 한 번만 등록해 두세요.</div>
+    \${API_URL ? \`<div class="msg info">파일에 <b>\${esc(API_URL)}</b> 로 정해져 있습니다.
+        바꾸려면 simony.html 맨 위의 API_URL 값을 고쳐 주세요.</div>\`
+      : \`<div class="searchbar">
+        <input type="text" id="apiUrl" value="\${esc(api)}"
+          placeholder="https://simony-api-xxxx.run.app">
+        <button class="btn" onclick="saveApi()">저장</button>
+      </div>\`}
+    \${api?'':'<div class="msg bad" style="margin-top:12px">주소가 없어 아래 기능이 동작하지 않습니다.</div>'}
+  </div>
+
+  <div class="panel">
+    <h2>① 명부 양식 내려받기</h2>`,
+  `function adminSync(){
+  const rid = S._syncRegion || S.regions[0]?.id;
+  S._syncRegion = rid;
+  $('adminBody').innerHTML = \`
+  <div class="panel">
+    <h2>① 명부 양식 내려받기</h2>`,
+  'removeLegacyBackendPanel'
+);
+
 html = html.replaceAll('Cloud Run 서버(simony-api2)', '보안 게이트웨이 서버(Cloudflare Worker)');
 const lastBody = html.lastIndexOf('</body>');
 if (lastBody < 0) throw new Error('Final </body> not found');
