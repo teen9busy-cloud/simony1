@@ -12,6 +12,7 @@ import { handleQuery, handleRpc } from './gateway.js';
 import { listCycles, createCycle, updateCycle, closeCycle, assignUnassignedRecords, getCycleArchiveManifest } from './cycles.js';
 import { handleClientTemplate, handleClientSyncPreview, handleClientSyncApply } from './clientSync.js';
 import { handleCompTestUpload, handleCompTestFile, handleCompTestDelete, handleCompTestCandidates, handleCompTestLink } from './compTests.js';
+import { handleArchiveList, handleArchiveFileUrl, handleArchiveUpload, handleArchivePatch, handleArchiveDelete } from './archive.js';
 
 const MAX_REPORT_BYTES = 15 * 1024 * 1024;
 const MAX_BOARD_BYTES = 3 * 1024 * 1024;
@@ -47,14 +48,17 @@ function timingSafeEqualHex(a, b) {
   return diff === 0;
 }
 
-async function mintSignedFileUrl(request, env, key, ttlSec = 3600, downloadName = null) {
+async function mintSignedFileUrl(request, env, key, ttlSec = 3600, downloadName = null, forceAttachment = false) {
   if (!env.FILE_SIGNING_SECRET) throw new Error('FILE_SIGNING_SECRET이 설정되지 않았습니다.');
   const exp = Math.floor(Date.now() / 1000) + ttlSec;
-  const payload = downloadName ? `${key}:${exp}:${downloadName}` : `${key}:${exp}`;
+  const payload = forceAttachment
+    ? `${key}:${exp}:${downloadName || ''}:att`
+    : (downloadName ? `${key}:${exp}:${downloadName}` : `${key}:${exp}`);
   const sig = await hmacHex(env.FILE_SIGNING_SECRET, payload);
   const origin = new URL(request.url).origin;
   let url = `${origin}/api/files/raw?key=${encodeURIComponent(key)}&exp=${exp}&sig=${sig}`;
   if (downloadName) url += `&name=${encodeURIComponent(downloadName)}`;
+  if (forceAttachment) url += `&att=1`;
   return url;
 }
 
@@ -582,17 +586,49 @@ export default {
         return jsonRes({ url: signed }, 200, ctx.setCookies);
       }
 
+      // ── Regional Archive Vault (보관함: manager+ scoped strictly to own regions; super_admin all) ──
+      if (pathname === '/api/archive/files' && method === 'GET') {
+        const { ctx, res } = await requireCtx(request, env, { minRole: 'manager' });
+        if (res) return res;
+        return jsonRes(await handleArchiveList(ctx, url, env), 200, ctx.setCookies);
+      }
+      if (pathname === '/api/archive/upload' && method === 'POST') {
+        const { ctx, res } = await requireCtx(request, env, { minRole: 'manager' });
+        if (res) return res;
+        return jsonRes(await handleArchiveUpload(ctx, await request.formData(), env), 201, ctx.setCookies);
+      }
+      const archMatch = pathname.match(/^\/api\/archive\/files\/([0-9a-f-]{36})(?:\/(url))?$/i);
+      if (archMatch) {
+        const [, fileId, sub] = archMatch;
+        const { ctx, res } = await requireCtx(request, env, { minRole: 'manager' });
+        if (res) return res;
+        if (sub === 'url' && method === 'GET') {
+          const dl = url.searchParams.get('download') === '1';
+          const signFn = (k, ttl, nm) => mintSignedFileUrl(request, env, k, ttl, nm, dl);
+          return jsonRes(await handleArchiveFileUrl(ctx, fileId, dl, env, signFn, executionCtx), 200, ctx.setCookies);
+        }
+        if (!sub && method === 'PATCH') {
+          return jsonRes(await handleArchivePatch(ctx, fileId, await readJson(request), env), 200, ctx.setCookies);
+        }
+        if (!sub && method === 'DELETE') {
+          return jsonRes(await handleArchiveDelete(ctx, fileId, env), 200, ctx.setCookies);
+        }
+      }
+
       // ── Signed R2 Streaming Endpoint ──
       if (pathname === '/api/files/raw' && method === 'GET') {
         const key = url.searchParams.get('key') || '';
         const exp = Number(url.searchParams.get('exp') || 0);
         const sig = url.searchParams.get('sig') || '';
         const dlName = url.searchParams.get('name');
+        const forceAtt = url.searchParams.get('att') === '1';
         if (!isSafeKey(key) || !exp || exp < Math.floor(Date.now() / 1000)) {
           return new Response('Link expired or invalid', { status: 403 });
         }
         if (!env.FILE_SIGNING_SECRET) return new Response('Misconfigured', { status: 500 });
-        const payload = dlName ? `${key}:${exp}:${dlName}` : `${key}:${exp}`;
+        const payload = forceAtt
+          ? `${key}:${exp}:${dlName || ''}:att`
+          : (dlName ? `${key}:${exp}:${dlName}` : `${key}:${exp}`);
         const expected = await hmacHex(env.FILE_SIGNING_SECRET, payload);
         if (!timingSafeEqualHex(sig, expected)) return new Response('Invalid signature', { status: 403 });
         if (!env.R2) return new Response('R2 missing', { status: 500 });
@@ -608,8 +644,8 @@ export default {
         headers.set('Cache-Control', 'private, max-age=300');
         headers.set('X-Content-Type-Options', 'nosniff');
         headers.set('Content-Security-Policy', "default-src 'none'; sandbox");
-        if (dlName || isActiveContent) {
-          const disp = isActiveContent ? 'attachment' : 'inline';
+        if (dlName || isActiveContent || forceAtt) {
+          const disp = (isActiveContent || forceAtt) ? 'attachment' : 'inline';
           const fname = dlName || key.split('/').pop() || 'file';
           headers.set('Content-Disposition', `${disp}; filename*=UTF-8''${encodeURIComponent(fname)}`);
         }

@@ -169,18 +169,19 @@ replaceMust(
   'uploadCycleRegionMeta'
 );
 
-// 8. Admin Navigation: add 과업 관리 ('cycles') & wire adminSpecial()
+// 8. Admin Navigation: add 과업 관리 ('cycles'), 보관함 ('archive') & wire adminSpecial()
 replaceMust(
   `    ['명부·기록', [['grid','내담자 명부'], ['records','전체 기록'],
                    ['listup','리스트업'],  ['trash','휴지통']]],`,
   `    ['명부·기록', [['grid','내담자 명부'], ['records','전체 기록'],
-                   ['listup','리스트업'], ['cycles','과업 관리'], ['trash','휴지통']]],`,
+                   ['listup','리스트업'], ['cycles','과업 관리'], ['archive','보관함'], ['trash','휴지통']]],`,
   'adminNavCyclesTab'
 );
 replaceMust(
   `  else if(sub==='listup') adminListUp();`,
   `  else if(sub==='listup') adminListUp();
   else if(sub==='cycles') adminCycles();
+  else if(sub==='archive') adminArchive();
   else if(sub==='special') adminSpecial();`,
   'adminTabDispatch'
 );

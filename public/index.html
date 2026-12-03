@@ -3079,7 +3079,7 @@ function renderAdmin(sub){
      성격이 같은 것끼리 세 묶음으로 나누었습니다. */
   const GROUPS = [
     ['명부·기록', [['grid','내담자 명부'], ['records','전체 기록'],
-                   ['listup','리스트업'], ['cycles','과업 관리'], ['trash','휴지통']]],
+                   ['listup','리스트업'], ['cycles','과업 관리'], ['archive','보관함'], ['trash','휴지통']]],
     ['설문·검사', [['survey','만족도 설문'], ['simple','간이검사'],
                    ['upload','검사 업로드']]],
     ['돌보니',    [['dolboni_qr','앱 배포 QR (PWA)'], ['dolboni_stats','돌보니 현황 및 랭킹'], ['dolboni_pending','신규 대원 승인 대기열'], ['dolboni_counsel','상담 신청 접수']]],
@@ -3116,6 +3116,7 @@ function renderAdmin(sub){
   if(sub==='grid') adminGrid();
   else if(sub==='listup') adminListUp();
   else if(sub==='cycles') adminCycles();
+  else if(sub==='archive') adminArchive();
   else if(sub==='special') adminSpecial();
   else if(sub==='survey') adminSurvey();
   else if(sub==='simple') adminSimple();

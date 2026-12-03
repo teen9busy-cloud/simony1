@@ -464,3 +464,383 @@ async function adminSpecial() {
     box.innerHTML = `<div class="panel"><div class="msg bad">불러오지 못했습니다: ${esc(e.message)}</div></div>`;
   }
 }
+
+/* ── Regional Archive Vault (#admin:archive — super_admin all, manager own regions) ── */
+function fmtArchBytes(b) {
+  const n = Number(b || 0);
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / 1048576).toFixed(2)} MB`;
+  return `${(n / 1073741824).toFixed(2)} GB`;
+}
+
+function archBucketLabel(t) {
+  return { comp_test: '종합심리검사', report: '업무보고·사진', archive: '미연결 보관함', board: '게시판', template: '서식', other: '기타' }[t] || t;
+}
+
+function archLinkBadge(s) {
+  if (s === 'unlinked') return '<span class="tag" style="background:#fef3c7;color:#92400e">미연결 보관</span>';
+  if (s === 'matched') return '<span class="tag" style="background:#dcfce7;color:#166534">매칭 완료</span>';
+  return '<span class="tag" style="background:#dbeafe;color:#1e40af">기록 연결</span>';
+}
+
+async function adminArchive() {
+  const box = $('adminBody');
+  const cycOpts = (S.cycles || []).map(c =>
+    `<option value="${esc(c.id)}" ${S._archCycle === c.id ? 'selected' : ''}>${esc(c.name)}</option>`
+  ).join('');
+  const unassignedOpt = isSuper()
+    ? `<option value="UNASSIGNED" ${S._archRegion === 'UNASSIGNED' ? 'selected' : ''}>📂 미분류 (최종관리자 전용)</option>`
+    : '';
+
+  box.innerHTML = `<div class="panel">
+    <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:8px">
+      <div>
+        <h2 style="margin:0">파일 보관함 <span class="cnt" id="archCnt"></span></h2>
+        <div class="desc" style="margin:4px 0 0">
+          ${isSuper()
+            ? '최종관리자 권한: 전 본부의 압축 이관 파일·종합심리검사 PDF·업무보고 사진·미연결 원본 파일을 클라우드플레어/수파베이스 접속 없이 바로 열람·관리합니다.'
+            : '중간관리자 권한: 담당 본부 및 관할 소방서 권역의 압축 이관 파일과 보관함 자료만 안전하게 열람·다운로드할 수 있습니다.'}
+        </div>
+      </div>
+      <button class="btn" onclick="openArchiveUploadModal()">+ 보관함 파일 올리기</button>
+    </div>
+
+    <div id="archSummaryCards" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin:12px 0 16px"></div>
+
+    <div class="client-row" style="margin-bottom:14px;align-items:flex-end;gap:10px">
+      <div class="field" style="min-width:170px;max-width:220px">
+        <label>지역 (권역)</label>
+        <select id="archRegion" onchange="onArchiveFilterChange()">
+          <option value="">${isSuper() ? '전체 권역 (미분류 포함)' : '담당 권역 전체'}</option>
+          ${unassignedOpt}
+          ${regionOptionsHTML(S._archRegion && S._archRegion !== 'UNASSIGNED' ? S._archRegion : '', { plain: true })}
+        </select>
+      </div>
+      <div class="field" style="min-width:135px;max-width:165px">
+        <label>자료 구분</label>
+        <select id="archBucket" onchange="onArchiveFilterChange()">
+          <option value="" ${!S._archBucket ? 'selected' : ''}>전체</option>
+          <option value="comp_test" ${S._archBucket === 'comp_test' ? 'selected' : ''}>종합심리검사 PDF</option>
+          <option value="report" ${S._archBucket === 'report' ? 'selected' : ''}>업무보고·사진</option>
+          <option value="archive" ${S._archBucket === 'archive' ? 'selected' : ''}>미연결 보관함</option>
+          <option value="board" ${S._archBucket === 'board' ? 'selected' : ''}>게시판 첨부</option>
+        </select>
+      </div>
+      <div class="field" style="min-width:120px;max-width:145px">
+        <label>파일 형식</label>
+        <select id="archCat" onchange="onArchiveFilterChange()">
+          <option value="" ${!S._archCat ? 'selected' : ''}>전체 형식</option>
+          <option value="image" ${S._archCat === 'image' ? 'selected' : ''}>이미지 (사진)</option>
+          <option value="pdf" ${S._archCat === 'pdf' ? 'selected' : ''}>PDF 문서</option>
+          <option value="hwp" ${S._archCat === 'hwp' ? 'selected' : ''}>한글 (.hwp/.hwpx)</option>
+          <option value="etc" ${S._archCat === 'etc' ? 'selected' : ''}>기타 (.xlsx 등)</option>
+        </select>
+      </div>
+      <div class="field" style="min-width:120px;max-width:150px">
+        <label>과업 (연도)</label>
+        <select id="archCycle" onchange="onArchiveFilterChange()">
+          <option value="">전체</option>${cycOpts}
+        </select>
+      </div>
+      <div class="field" style="flex:1;min-width:180px">
+        <label>파일명 · 메모 검색</label>
+        <input type="text" id="archQ" placeholder="파일명 일부 또는 키워드" value="${esc(S._archQ || '')}" oninput="onArchiveFilterChange()">
+      </div>
+    </div>
+
+    <div class="scroll-x"><div id="archTableBox" class="empty">보관함 목록을 불러오는 중…</div></div>
+    <div id="archPager" style="display:flex;justify-content:center;gap:8px;margin-top:14px"></div>
+  </div>`;
+
+  S._archOffset = 0;
+  await loadArchiveFiles({ withSummary: true });
+}
+
+let _archDebounce = null;
+function onArchiveFilterChange() {
+  S._archRegion = $('archRegion')?.value || '';
+  S._archBucket = $('archBucket')?.value || '';
+  S._archCat = $('archCat')?.value || '';
+  S._archCycle = $('archCycle')?.value || '';
+  S._archQ = ($('archQ')?.value || '').trim();
+  S._archOffset = 0;
+  clearTimeout(_archDebounce);
+  _archDebounce = setTimeout(() => loadArchiveFiles({ withSummary: false }), 250);
+}
+
+async function loadArchiveFiles({ withSummary = false } = {}) {
+  const box = $('archTableBox');
+  if (!box) return;
+  try {
+    const p = new URLSearchParams();
+    p.set('limit', '60');
+    p.set('offset', String(S._archOffset || 0));
+    if (S._archRegion) p.set('region_id', S._archRegion);
+    if (S._archBucket) p.set('bucket_type', S._archBucket);
+    if (S._archCat) p.set('file_cat', S._archCat);
+    if (S._archCycle) p.set('cycle_id', S._archCycle);
+    if (S._archQ) p.set('q', S._archQ);
+    if (withSummary) p.set('with_summary', '1');
+
+    const res = await simonyApiJson(`/api/archive/files?${p.toString()}`, { method: 'GET' });
+    const files = res.files || [];
+    const total = res.total ?? files.length;
+    if ($('archCnt')) $('archCnt').textContent = `${total.toLocaleString()}개`;
+
+    if (res.summary && $('archSummaryCards')) {
+      const s = res.summary;
+      const savedPct = s.orig_bytes > s.total_bytes && s.orig_bytes > 0
+        ? Math.round(((s.orig_bytes - s.total_bytes) / s.orig_bytes) * 100)
+        : 0;
+      const card = (lbl, val, sub = '') =>
+        `<div style="background:#f8faf9;border:1px solid var(--line);border-radius:8px;padding:10px 12px">
+          <div style="font-size:12px;color:var(--sub);font-weight:600">${esc(lbl)}</div>
+          <div style="font-size:19px;font-weight:700;color:var(--ink);margin-top:2px">${esc(val)}</div>
+          ${sub ? `<div style="font-size:12px;color:var(--accent);margin-top:1px">${esc(sub)}</div>` : ''}
+        </div>`;
+      $('archSummaryCards').innerHTML = [
+        card('관할 보관함 전체', `${Number(s.total_files || 0).toLocaleString()}건`,
+          `${fmtArchBytes(s.total_bytes)}${savedPct > 0 ? ` (${savedPct}% 압축됨)` : ''}`),
+        card('종합심리검사 PDF', `${Number(s.by_bucket?.comp_test || 0).toLocaleString()}건`),
+        card('업무보고·사진', `${Number(s.by_bucket?.report || 0).toLocaleString()}건`),
+        card('미연결 보관함', `${Number(s.by_bucket?.archive || 0).toLocaleString()}건`,
+          isSuper() && s.unassigned_count ? `미분류 ${s.unassigned_count}건 포함` : ''),
+      ].join('');
+    }
+
+    const rMap = {};
+    (S.allRegions || S.regions || []).forEach(r => { rMap[r.id] = r; });
+
+    if (!files.length) {
+      box.innerHTML = '<div class="empty">조건에 맞는 파일이 없습니다.</div>';
+      if ($('archPager')) $('archPager').innerHTML = '';
+      return;
+    }
+
+    const rowsHtml = files.map(f => {
+      const regObj = f.region_id ? rMap[f.region_id] : null;
+      const parentObj = regObj?.parent_id ? rMap[regObj.parent_id] : null;
+      const regText = regObj
+        ? (parentObj ? `${parentObj.name} · ${regObj.name}` : regObj.name)
+        : (f.hq_name || '미분류');
+      const sizeStr = fmtArchBytes(f.bytes)
+        + (f.orig_bytes && f.orig_bytes > f.bytes ? ` <span style="color:var(--sub);font-size:12px">(원본 ${fmtArchBytes(f.orig_bytes)})</span>` : '');
+      const canReassign = isSuper() || S.me?.role === 'manager';
+      const canDelete = f.bucket_type === 'archive' || f.bucket_type === 'other';
+
+      return `<tr>
+        <td><b>${esc(f.original_name || f.r2_key?.split('/').pop() || '파일')}</b>
+          ${f.notes ? `<div style="font-size:12px;color:var(--sub)">${esc(f.notes)}</div>` : ''}
+        </td>
+        <td>${esc(regText)}</td>
+        <td>${esc(archBucketLabel(f.bucket_type))}</td>
+        <td>${archLinkBadge(f.link_status)}</td>
+        <td class="num" style="white-space:nowrap">${sizeStr}</td>
+        <td style="white-space:nowrap">${fmtDate(f.created_at)}</td>
+        <td style="white-space:nowrap">
+          <button class="btn ghost" style="padding:4px 9px;font-size:13px" onclick="previewArchiveFile('${esc(f.id)}')">보기</button>
+          <button class="btn ghost" style="padding:4px 9px;font-size:13px" onclick="downloadArchiveFile('${esc(f.id)}')">받기</button>
+          ${canReassign ? `<button class="btn ghost" style="padding:4px 9px;font-size:13px" onclick="openArchiveEditModal('${esc(f.id)}','${esc(f.region_id || '')}','${esc(f.notes || '')}','${esc(f.original_name || '')}')">분류</button>` : ''}
+          ${canDelete ? `<button class="btn danger" style="padding:4px 9px;font-size:13px" onclick="deleteArchiveFile('${esc(f.id)}','${esc(f.original_name || '')}')">삭제</button>` : ''}
+        </td>
+      </tr>`;
+    }).join('');
+
+    box.innerHTML = `<table>
+      <thead><tr>
+        <th>파일명 / 메모</th><th>소속 지역</th><th>구분</th><th>연결</th><th class="num">용량</th><th>등록일</th><th>작업</th>
+      </tr></thead>
+      <tbody>${rowsHtml}</tbody>
+    </table>`;
+
+    const off = S._archOffset || 0;
+    const lim = 60;
+    const pager = $('archPager');
+    if (pager) {
+      let pgHtml = '';
+      if (off > 0) pgHtml += `<button class="btn ghost" onclick="moveArchivePage(${Math.max(0, off - lim)})">이전 60건</button>`;
+      pgHtml += `<span style="align-self:center;font-size:14px;color:var(--sub)">${off + 1} ~ ${Math.min(off + files.length, total)} / 총 ${total.toLocaleString()}건</span>`;
+      if (off + files.length < total) pgHtml += `<button class="btn ghost" onclick="moveArchivePage(${off + lim})">다음 60건</button>`;
+      pager.innerHTML = pgHtml;
+    }
+  } catch (e) {
+    box.innerHTML = `<div class="msg bad">보관함을 불러오지 못했습니다: ${esc(e.message)}</div>`;
+  }
+}
+
+function moveArchivePage(nextOff) {
+  S._archOffset = Math.max(0, nextOff);
+  loadArchiveFiles({ withSummary: false });
+}
+
+async function previewArchiveFile(id) {
+  try {
+    const res = await simonyApiJson(`/api/archive/files/${encodeURIComponent(id)}/url`, { method: 'GET' });
+    const f = res.file || {};
+    const mime = String(f.mime_type || '').toLowerCase();
+    const url = res.url;
+    document.getElementById('archPreviewOverlay')?.remove();
+    const ov = document.createElement('div');
+    ov.id = 'archPreviewOverlay';
+    ov.className = 'overlay';
+
+    let bodyHtml = '';
+    if (mime.startsWith('image/')) {
+      bodyHtml = `<div style="text-align:center;max-height:74vh;overflow:auto;background:#111;border-radius:8px;padding:10px">
+        <img src="${esc(url)}" alt="${esc(f.original_name || '이미지')}" style="max-width:100%;max-height:70vh;object-fit:contain">
+      </div>`;
+    } else if (mime === 'application/pdf') {
+      bodyHtml = `<iframe src="${esc(url)}" style="width:100%;height:74vh;border:1px solid var(--line);border-radius:8px;background:#fff"></iframe>`;
+    } else {
+      bodyHtml = `<div class="msg info" style="margin:14px 0">
+        이 파일 형식(<b>${esc(f.mime_type || '문서')}</b>)은 브라우저 직접 미리보기를 지원하지 않습니다.<br>
+        아래 <b>파일 내려받기</b> 버튼을 눌러 PC에서 열어 보세요.
+      </div>`;
+    }
+
+    ov.innerHTML = `<div class="modal" style="max-width:960px;width:95vw">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px">
+        <h3 style="margin:0;word-break:break-all">📄 ${esc(f.original_name || '파일 미리보기')}</h3>
+        <button class="btn ghost" onclick="document.getElementById('archPreviewOverlay')?.remove()">닫기</button>
+      </div>
+      ${bodyHtml}
+      <div class="actions" style="margin-top:12px">
+        <button class="btn" onclick="downloadArchiveFile('${esc(id)}')">파일 내려받기</button>
+        <button class="btn ghost" onclick="document.getElementById('archPreviewOverlay')?.remove()">닫기</button>
+      </div>
+    </div>`;
+    ov.addEventListener('click', ev => { if (ev.target === ov) ov.remove(); });
+    document.body.appendChild(ov);
+  } catch (e) {
+    toast(e.message, 'bad');
+  }
+}
+
+async function downloadArchiveFile(id) {
+  try {
+    const res = await simonyApiJson(`/api/archive/files/${encodeURIComponent(id)}/url?download=1`, { method: 'GET' });
+    const a = document.createElement('a');
+    a.href = res.url;
+    a.download = res.file?.original_name || 'download';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  } catch (e) {
+    toast(e.message, 'bad');
+  }
+}
+
+function openArchiveUploadModal() {
+  document.getElementById('archUpOverlay')?.remove();
+  const ov = document.createElement('div');
+  ov.id = 'archUpOverlay';
+  ov.className = 'overlay';
+  ov.innerHTML = `<div class="modal" style="max-width:540px">
+    <h3>📤 보관함에 파일 올리기</h3>
+    <div id="archUpMsg"></div>
+    <div class="field"><label>귀속 지역</label>
+      <select id="archUpReg">
+        ${isSuper() ? '<option value="">미분류 (최종관리자 전용)</option>' : ''}
+        ${regionOptionsHTML('', { plain: true })}
+      </select>
+    </div>
+    <div class="field"><label>메모 (선택)</label>
+      <input type="text" id="archUpNotes" placeholder="예: 2026 창원 교육 자료 원본">
+    </div>
+    <div class="field"><label>파일 선택 (최대 20개, 개당 25MB 이하)</label>
+      <input type="file" id="archUpFiles" multiple>
+    </div>
+    <div class="actions">
+      <button class="btn" id="archUpBtn" onclick="submitArchiveUpload()">업로드 시작</button>
+      <button class="btn ghost" onclick="document.getElementById('archUpOverlay')?.remove()">취소</button>
+    </div>
+  </div>`;
+  document.body.appendChild(ov);
+}
+
+async function submitArchiveUpload() {
+  const inp = document.getElementById('archUpFiles');
+  const files = [...(inp?.files || [])];
+  const msg = document.getElementById('archUpMsg');
+  const btn = document.getElementById('archUpBtn');
+  if (!files.length) { msg.innerHTML = '<div class="msg bad">올릴 파일을 선택해 주세요.</div>'; return; }
+
+  const fd = new FormData();
+  files.forEach(f => fd.append('files', f));
+  const rid = document.getElementById('archUpReg')?.value || '';
+  if (rid) fd.append('region_id', rid);
+  const notes = document.getElementById('archUpNotes')?.value?.trim() || '';
+  if (notes) fd.append('notes', notes);
+  if (S.activeCycleId) fd.append('cycle_id', S.activeCycleId);
+  fd.append('bucket_type', 'archive');
+  fd.append('link_status', 'unlinked');
+
+  btn.disabled = true; btn.textContent = '올리는 중…';
+  try {
+    const res = await apiCall('/api/archive/upload', { method: 'POST', body: fd });
+    const data = await res.json();
+    document.getElementById('archUpOverlay')?.remove();
+    toast(`보관함에 ${data.count || files.length}개 파일이 등록되었습니다.`);
+    await loadArchiveFiles({ withSummary: true });
+  } catch (e) {
+    msg.innerHTML = `<div class="msg bad">${esc(e.message)}</div>`;
+    btn.disabled = false; btn.textContent = '업로드 시작';
+  }
+}
+
+function openArchiveEditModal(id, curReg, curNotes, origName) {
+  document.getElementById('archEditOverlay')?.remove();
+  const ov = document.createElement('div');
+  ov.id = 'archEditOverlay';
+  ov.className = 'overlay';
+  ov.innerHTML = `<div class="modal" style="max-width:480px">
+    <h3>🏷️ 파일 지역 분류 · 메모 수정</h3>
+    <div class="hint" style="margin-bottom:10px;word-break:break-all">${esc(origName)}</div>
+    <div id="archEditMsg"></div>
+    <div class="field"><label>소속 지역</label>
+      <select id="archEditReg">
+        ${isSuper() ? `<option value="" ${!curReg ? 'selected' : ''}>미분류 (최종관리자 전용)</option>` : ''}
+        ${regionOptionsHTML(curReg || '', { plain: true })}
+      </select>
+    </div>
+    <div class="field"><label>메모</label>
+      <input type="text" id="archEditNotes" value="${esc(curNotes || '')}">
+    </div>
+    <div class="actions">
+      <button class="btn" id="archEditSave" onclick="submitArchiveEdit('${esc(id)}')">저장</button>
+      <button class="btn ghost" onclick="document.getElementById('archEditOverlay')?.remove()">취소</button>
+    </div>
+  </div>`;
+  document.body.appendChild(ov);
+}
+
+async function submitArchiveEdit(id) {
+  const reg = document.getElementById('archEditReg')?.value || '';
+  const notes = document.getElementById('archEditNotes')?.value || '';
+  const btn = document.getElementById('archEditSave');
+  btn.disabled = true; btn.textContent = '저장 중…';
+  try {
+    await simonyApiJson(`/api/archive/files/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: { region_id: reg || null, notes },
+    });
+    document.getElementById('archEditOverlay')?.remove();
+    toast('파일 분류 정보가 수정되었습니다.');
+    await loadArchiveFiles({ withSummary: true });
+  } catch (e) {
+    document.getElementById('archEditMsg').innerHTML = `<div class="msg bad">${esc(e.message)}</div>`;
+    btn.disabled = false; btn.textContent = '저장';
+  }
+}
+
+async function deleteArchiveFile(id, origName) {
+  if (!confirm(`[${origName || id}] 파일을 보관함과 R2 스토리지에서 영구 삭제할까요?`)) return;
+  try {
+    await simonyApiJson(`/api/archive/files/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    toast('보관함 파일이 삭제되었습니다.');
+    await loadArchiveFiles({ withSummary: true });
+  } catch (e) {
+    toast(e.message, 'bad');
+  }
+}
